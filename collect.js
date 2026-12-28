@@ -93,15 +93,38 @@ function prLines(body) {
   return parts.filter((p) => cfg.prKeywords.some((k) => (k === "PR" || k === "IR" ? matcher(k).test(p) : p.includes(k)))).map((p) => p.slice(0, 80)).slice(0, 6);
 }
 
+// 마지막 수집 이후 며칠이 비었는지 (멈췄다 다시 돌 때 빠진 기간까지 모으기 위함)
+function gapDays(iso) { const t = Date.parse(iso || ""); return isNaN(t) ? 0 : (Date.now() - t) / 86400000; }
+const newsDays = (prev, base) => Math.min(10, Math.max(base, Math.ceil(gapDays(prev.updated)) + 1));
+// 연합뉴스 목록 시각 "12-24 10:36"(한국시간) → 밀리초. 1월에 보는 12월 기사는 작년으로
+function ynaMs(t) {
+  const m = /^(\d{2})-(\d{2}) (\d{2}):(\d{2})$/.exec(t || ""); if (!m) return NaN;
+  const k = new Date(Date.now() + 9 * 3600000);
+  const y = k.getUTCFullYear() - (+m[1] > k.getUTCMonth() + 1 ? 1 : 0);
+  return Date.UTC(y, +m[1] - 1, +m[2], +m[3], +m[4]) - 9 * 3600000;
+}
+// 기본 3쪽. 그 안에 직전 수집 시각까지 닿지 않으면 닿을 때까지 더 읽음 (최대 20쪽)
+async function ynaPages(base, section, since) {
+  const out = [];
+  for (let p = 1; p <= 20; p++) {
+    const items = parseYnaList(await get(p > 1 ? `${base}/${p}` : base), section).filter((x) => /\d/.test(x.time));
+    out.push(...items);
+    const oldest = Math.min(...items.map((x) => ynaMs(x.time)).filter((x) => !isNaN(x)));
+    if (p >= 3 && (!items.length || isNaN(since) || oldest <= since)) break;
+  }
+  return out;
+}
+
 async function collectPeople(prev) {
   const cache = new Map((prev.personnel || []).map((x) => [x.link, x]));
-  const pages = (base, n) => Array.from({ length: n }, (_, i) => (i ? `${base}/${i + 1}` : base));
-  const urls = [...pages("https://www.yna.co.kr/people/personnel", 3), ...pages("https://www.yna.co.kr/people/obituary-notice", 3)];
-  const html = await pool(urls, 2, (u) => get(u));
-  const pHtml = html.slice(0, 3), oHtml = html.slice(3);
+  const since = Date.parse(prev.peopleUpdated || "");
+  const [pList, oList] = await Promise.all([
+    ynaPages("https://www.yna.co.kr/people/personnel", "인사", since),
+    ynaPages("https://www.yna.co.kr/people/obituary-notice", "부고", since),
+  ]);
   const uniq = (arr) => [...new Map(arr.map((x) => [x.link, x])).values()];
-  const personnel = uniq(pHtml.flatMap((h) => parseYnaList(h, "인사"))).filter((x) => /\d/.test(x.time) && !x.title.startsWith("[부고]"));
-  const obituary = uniq(oHtml.flatMap((h) => parseYnaList(h, "부고"))).filter((x) => /\d/.test(x.time));
+  const personnel = uniq(pList).filter((x) => !x.title.startsWith("[부고]"));
+  const obituary = uniq(oList);
 
   // 인사 기사 본문을 읽어 대상 기업/홍보 라인 판별
   await pool(personnel, 3, async (it) => {
@@ -123,7 +146,7 @@ async function collectPeople(prev) {
     it.lead = "";
   }
   // 구글 뉴스로 대기업 임원인사 보완 (연합뉴스에 없는 그룹 정기인사)
-  const execNews = (await Promise.all(["임원인사", "정기 인사 그룹", "홍보실장 선임 OR 커뮤니케이션실장 선임"].map((q) => gnews(q, 3))))
+  const execNews = (await Promise.all(["임원인사", "정기 인사 그룹", "홍보실장 선임 OR 커뮤니케이션실장 선임"].map((q) => gnews(q, newsDays(prev, 3)))))
     .flat()
     .filter((n) => /인사|선임|승진|취임|내정/.test(n.title));
   const execUniq = dedupe(execNews.sort((a, b) => b.date.localeCompare(a.date)))
@@ -131,11 +154,11 @@ async function collectPeople(prev) {
   return { personnel, obituary, execNews: execUniq.slice(0, 60) };
 }
 
-async function collectCompanyNews() {
+async function collectCompanyNews(prev) {
   const res = await pool(cfg.companies, 3, async (c) => {
     // 한 단어짜리 검색어는 "정확히 일치"로 (구글이 비슷한 단어 기사로 채우는 것 방지)
     const q = c.q.split(" OR ").map((t) => (t.startsWith('"') || t.includes(" ") ? t : `"${t}"`)).join(" OR ");
-    const items = await gnews(q, 2);
+    const items = await gnews(q, newsDays(prev, 2));
     return dedupe(items.sort((a, b) => b.date.localeCompare(a.date)))
       .map((n) => {
         const cls = classify(n.title);
@@ -174,24 +197,29 @@ async function collectSponsor() {
   const peopleOnly = process.argv[2] === "people";
   const [people, news, sponsor] = await Promise.all([
     collectPeople(prev),
-    peopleOnly ? prev.news || [] : collectCompanyNews(),
+    peopleOnly ? prev.news || [] : collectCompanyNews(prev),
     peopleOnly ? prev.sponsor || [] : collectSponsor(),
   ]);
   // 수집이 막혀 비어 버린 항목은 직전 데이터 유지
   const keep = (cur, key, min) => (cur.length >= min ? cur : (console.warn(key + ": 수집 부족, 직전 데이터 유지"), prev[key] || cur));
+  const peopleOk = people.personnel.length >= 5 && people.obituary.length >= 5; // 실패한 수집을 '방금 갱신'으로 표시하지 않음
+  const newsOk = peopleOnly || news.length >= 100;
   people.personnel = keep(people.personnel, "personnel", 5);
   people.obituary = keep(people.obituary, "obituary", 5);
   people.execNews = keep(people.execNews, "execNews", 3);
   let briefing = null;
   try { briefing = JSON.parse(fs.readFileSync(BRIEF, "utf8")); } catch {}
   const data = {
-    updated: peopleOnly ? prev.updated : new Date().toISOString(),
-    peopleUpdated: new Date().toISOString(),
+    updated: peopleOnly || !newsOk ? prev.updated : new Date().toISOString(),
+    peopleUpdated: peopleOk ? new Date().toISOString() : prev.peopleUpdated,
     companies: cfg.companies.map(({ name, group, watch }) => ({ name, group, watch: !!watch })),
     news: keep(news, "news", 100), sponsor: keep(sponsor, "sponsor", 10), ...people, briefing,
   };
   // node collect.js brief → 전체 수집 + 규칙 기반 브리핑 새로 작성 (오전 9시)
-  if (process.argv[2] === "brief") {
+  //  9시 실행이 빠졌으면 그날 9시 이후 첫 전체 수집에서 대신 작성
+  const kNow = new Date(Date.now() + 9 * 3600000);
+  const briefMissing = !peopleOnly && kNow.getUTCHours() >= 9 && (!briefing || briefing.date !== kNow.toISOString().slice(0, 10));
+  if (process.argv[2] === "brief" || briefMissing) {
     data.briefing = require("./briefing")(data);
     fs.writeFileSync(BRIEF, JSON.stringify(data.briefing, null, 2));
   }

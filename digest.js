@@ -140,7 +140,24 @@ function build(D, now = new Date(), from = defaultFrom(now)) {
 //  · 같은 날짜·같은 오전/오후(주말은 그날 하나)는 최신으로 교체
 //  · 시작 시각 = 직전 '다른' 메시지가 끝난 시각 (없으면 기본값)
 //  · 최근 14일 보관
+// 멈춰 있던 동안 못 만든 메시지를 원래 시각(평일 10:00·17:00, 주말 17:00) 기준으로 채움
+function fillMissed(D, list, now) {
+  const ends = list.filter((e) => e.range).map((e) => Date.parse(e.range[1]));
+  if (!ends.length) return list;
+  let from = new Date(Math.max(...ends));
+  const out = [...list], day = kst(from);
+  for (let i = 0; i <= 14; i++) {
+    for (const hh of isWeekend(day) ? [17] : [10, 17]) {
+      const t = kstAt(day, hh), date = day.toISOString().slice(0, 10), slot = slotOf(t);
+      if (t <= from || t > now || out.some((e) => e.date === date && e.slot === slot)) continue;
+      out.push(build(D, t, from)); from = t;
+    }
+    day.setUTCDate(day.getUTCDate() + 1);
+  }
+  return out.sort((a, b) => b.made.localeCompare(a.made));
+}
 module.exports = function updateDigest(D, prevDigest, now = new Date()) {
+  prevDigest = fillMissed(D, prevDigest || [], now);
   const k = kst(now), date = k.toISOString().slice(0, 10), slot = slotOf(now);
   // 이미 보낸 메시지는 확정: 오전은 10:30, 오후·주말은 17:05 이후 실행에서 다시 고치지 않음
   //  (그 뒤에 올라온 소식은 다음 메시지로 넘어감)

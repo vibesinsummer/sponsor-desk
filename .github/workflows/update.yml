@@ -1,5 +1,6 @@
 # 커뮤니케이션 2국 자동 업데이트
-# 실행 시각은 외부 서비스 cron-job.org 가 정함 (GitHub 자체 예약은 크게 지연돼서 사용하지 않음)
+# 주 실행: 외부 서비스 cron-job.org (정시, GitHub 토큰 필요 — 토큰이 만료되면 멈춤)
+# 예비 실행: GitHub 자체 예약 (토큰 불필요, 늦을 수 있음). 25분 안에 갱신된 데이터가 있으면 건너뜀
 #   매일 09:00 ~ 20:30, 30분마다 workflow_dispatch(mode=auto) 호출
 #   auto: 한국 09:00~09:29 = 전체 수집 + 브리핑, 그 외 = 전체 수집(인사·부고 포함)
 # 인사·부고 단체 메시지: 오전은 10:00 실행부터, 오후·주말은 16:30 실행부터 작성 (오전 10:30·오후 17:05 이후엔 고정)
@@ -10,6 +11,8 @@
 name: 자동 업데이트
 
 on:
+  schedule:
+    - cron: "12,42 22,23,0-12 * * *"   # 한국 07:12 ~ 21:42, 30분마다 (예비)
   workflow_dispatch:
     inputs:
       mode:
@@ -44,10 +47,10 @@ jobs:
         id: mode
         run: |
           case "${{ github.event_name }}:${{ github.event.schedule }}" in
-            "schedule:0 0 * * *") MODE=brief ;;
-            "schedule:0 1 * * *") MODE=people ;;
-            "schedule:0 7 * * *") MODE=full ;;
-            "schedule:30 7 * * *") MODE=people ;;
+            schedule:*)
+              AGE=$(node -p 'Math.floor((Date.now()-Date.parse(JSON.parse(require("fs").readFileSync("data.json")).updated))/60000)')
+              echo "마지막 갱신 ${AGE}분 전"
+              if [ "$AGE" -lt 25 ]; then MODE=none; else MODE=auto; fi ;;
             workflow_dispatch:*)  MODE="${{ github.event.inputs.mode }}" ;;
             *)                    MODE=none ;;   # 코드만 고친 경우: 수집 없이 사이트 빌드만 점검
           esac
